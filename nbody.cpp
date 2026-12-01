@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <algorithm>
 #include <string>
@@ -25,6 +26,47 @@
 namespace {
 
 constexpr int kTile = 256;
+
+// stdio reports a short count rather than throwing, and nothing here used to
+// look. On Lustre a quota rejection surfaces exactly that way, so an unchecked
+// fwrite leaves a truncated file that stays plausible until the frames come out
+// wrong hours later. Reads get the same treatment: a truncated initial-
+// conditions file would otherwise load as silent garbage.
+namespace io {
+
+[[noreturn]] inline void die(const char *what, const char *path) {
+  std::fprintf(stderr, "\nFATAL: %s %s: %s\n", what, path,
+               errno ? std::strerror(errno) : "short count");
+  std::fprintf(stderr,
+               "  A Lustre quota rejection looks like this. Check `myquota`.\n");
+  std::fflush(stderr);
+  MPI_Abort(MPI_COMM_WORLD, 3);
+  std::abort();                     // unreachable; keeps the compiler quiet
+}
+
+inline FILE *open_or_die(const char *path, const char *mode, const char *what) {
+  FILE *f = std::fopen(path, mode);
+  if (!f) die(what, path);
+  return f;
+}
+
+inline void write_or_die(FILE *f, const void *buf, size_t elem, size_t count,
+                         const char *path) {
+  if (std::fwrite(buf, elem, count, f) != count) die("writing", path);
+}
+
+inline void read_or_die(FILE *f, void *buf, size_t elem, size_t count,
+                        const char *path) {
+  if (std::fread(buf, elem, count, f) != count) die("reading", path);
+}
+
+// Closing is part of writing: the last buffered block is flushed here, so a
+// quota failure on the tail of a file shows up at close and nowhere else.
+inline void close_or_die(FILE *f, const char *path) {
+  if (std::fclose(f) != 0) die("closing", path);
+}
+
+}  // namespace io
 
 struct Args {
   std::string ic = "ic.bin";
@@ -122,15 +164,16 @@ int main(int argc, char **argv) {
   {
     std::vector<float> p, v, m;
     if (!rank) {
-      FILE *f = std::fopen(args.ic.c_str(), "rb");
-      if (!f) { std::fprintf(stderr, "cannot open %s\n", args.ic.c_str()); MPI_Abort(MPI_COMM_WORLD, 1); }
-      if (std::fread(&N, sizeof(int64_t), 1, f) != 1) MPI_Abort(MPI_COMM_WORLD, 1);
-      p.resize(3 * N); v.resize(3 * N); m.resize(N);
-      std::fread(p.data(), sizeof(float), 3 * N, f);
-      std::fread(v.data(), sizeof(float), 3 * N, f);
-      std::fread(m.data(), sizeof(float), N, f);
-      kindbuf.resize(N);
-      std::fread(kindbuf.data(), sizeof(int32_t), N, f);
+      const char *path = args.ic.c_str();
+      FILE *f = io::open_or_die(path, "rb", "cannot open");
+      io::read_or_die(f, &N, sizeof(int64_t), 1, path);
+      if (N <= 0) { std::fprintf(stderr, "bad particle count %lld in %s\n",
+                                 (long long)N, path); MPI_Abort(MPI_COMM_WORLD, 1); }
+      p.resize(3 * N); v.resize(3 * N); m.resize(N); kindbuf.resize(N);
+      io::read_or_die(f, p.data(), sizeof(float), 3 * N, path);
+      io::read_or_die(f, v.data(), sizeof(float), 3 * N, path);
+      io::read_or_die(f, m.data(), sizeof(float), N, path);
+      io::read_or_die(f, kindbuf.data(), sizeof(int32_t), N, path);
       std::fclose(f);
     }
     MPI_Bcast(&N, 1, MPI_INT64_T, 0, MPI_COMM_WORLD);
@@ -201,8 +244,8 @@ int main(int argc, char **argv) {
       if (!rank) {
         char path[512];
         std::snprintf(path, sizeof(path), "%s/snap_%05lld.bin", args.outdir.c_str(), (long long)snap);
-        FILE *f = std::fopen(path, "wb");
-        if (f) {
+        {
+          FILE *f = io::open_or_die(path, "wb", "cannot create");
           // Write every snap_stride-th particle. The initial conditions are
           // laid out in contiguous component blocks, so a fixed stride samples
           // halo and disk of both galaxies in the right proportion - enough for
@@ -213,8 +256,8 @@ int main(int argc, char **argv) {
           for (int64_t i = 0; i < N; i += args.snap_stride, ++k) {
             xyz[3*k] = h_pos[i].x(); xyz[3*k+1] = h_pos[i].y(); xyz[3*k+2] = h_pos[i].z();
           }
-          std::fwrite(xyz.data(), sizeof(float), 3 * ns, f);
-          std::fclose(f);
+          io::write_or_die(f, xyz.data(), sizeof(float), 3 * ns, path);
+          io::close_or_die(f, path);
         }
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         std::printf("snap %05lld  step %lld/%lld  t=%.2f  elapsed=%.1fs\n",
@@ -292,20 +335,21 @@ int main(int argc, char **argv) {
     MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, h_vel.data(),
                    vcounts.data(), vdispls.data(), MPI_FLOAT, MPI_COMM_WORLD);
     if (!rank) {
-      FILE *f = std::fopen(args.final_state.c_str(), "wb");
-      if (f) {
+      const char *fspath = args.final_state.c_str();
+      {
+        FILE *f = io::open_or_die(fspath, "wb", "cannot create");
         std::vector<float> xyz(3 * N), mm(N);
         for (int64_t i = 0; i < N; ++i) {
           xyz[3*i] = h_pos[i].x(); xyz[3*i+1] = h_pos[i].y(); xyz[3*i+2] = h_pos[i].z();
           mm[i] = h_pos[i].w();
         }
-        std::fwrite(&N, sizeof(int64_t), 1, f);
-        std::fwrite(xyz.data(), sizeof(float), 3 * N, f);
-        std::fwrite(h_vel.data(), sizeof(float), 3 * N, f);
-        std::fwrite(mm.data(), sizeof(float), N, f);
-        std::fwrite(kindbuf.data(), sizeof(int32_t), N, f);
-        std::fclose(f);
-        std::printf("wrote restart state to %s\n", args.final_state.c_str());
+        io::write_or_die(f, &N, sizeof(int64_t), 1, fspath);
+        io::write_or_die(f, xyz.data(), sizeof(float), 3 * N, fspath);
+        io::write_or_die(f, h_vel.data(), sizeof(float), 3 * N, fspath);
+        io::write_or_die(f, mm.data(), sizeof(float), N, fspath);
+        io::write_or_die(f, kindbuf.data(), sizeof(int32_t), N, fspath);
+        io::close_or_die(f, fspath);
+        std::printf("wrote restart state to %s\n", fspath);
       }
     }
   }

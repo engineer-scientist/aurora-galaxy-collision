@@ -101,23 +101,29 @@ def classify(sep):
     return "ongoing"
 
 
-def measured_rate(simlog):
+def measured_rate(simlogs):
     """Recover ms/step and interaction rate from the snapshot trace.
 
-    The solver's own summary line is not trusted here: older builds divided
-    elapsed time by the steps *requested* rather than completed, which
-    overstates the rate of any run that stopped early.
+    Accepts one log or several. A run split across chained jobs has one log per
+    job, each restarting its step counter and clock from zero, so steps and
+    elapsed time are summed per log rather than read off the last line of the
+    last one. The solver's own summary line is not trusted: older builds divided
+    elapsed time by the steps *requested* rather than completed.
     """
-    if not simlog or not os.path.exists(simlog):
-        return None
-    txt = open(simlog, errors="ignore").read()
-    n = re.search(r"^N=(\d+)", txt, re.M)
-    marks = re.findall(r"step (\d+)/\d+.*?elapsed=([\d.]+)s", txt)
-    if not n or not marks:
-        return None
-    N = int(n.group(1))
-    steps, el = int(marks[-1][0]), float(marks[-1][1])
-    if steps == 0 or el == 0:
+    if isinstance(simlogs, str):
+        simlogs = [q for q in simlogs.split(",") if q]
+    N, steps, el = None, 0, 0.0
+    for path in simlogs:
+        if not os.path.exists(path):
+            continue
+        txt = open(path, errors="ignore").read()
+        n = re.search(r"^N=(\d+)", txt, re.M)
+        marks = re.findall(r"step (\d+)/\d+.*?elapsed=([\d.]+)s", txt)
+        if not n or not marks:
+            continue
+        N = N or int(n.group(1))
+        steps += int(marks[-1][0]); el += float(marks[-1][1])
+    if not N or steps == 0 or el == 0:
         return None
     return dict(N=N, steps=steps, elapsed=el,
                 ms=1e3 * el / steps, rate=float(N) * N * steps / el)
@@ -166,12 +172,14 @@ def main():
             peak = _i
             break
 
-    _hdr = open(args.simlog, errors="ignore").read() if (args.simlog and os.path.exists(args.simlog)) else ""
-    _m = re.search(r"steps=(\d+)", _hdr)
-    STEPS_REQUESTED = int(_m.group(1)) if _m else 0
+    _logs = [q for q in args.simlog.split(",") if q and os.path.exists(q)]
+    _texts = [open(q, errors="ignore").read() for q in _logs]
+    _hdr = _texts[0] if _texts else ""
+    STEPS_REQUESTED = sum(int(m.group(1)) for m in
+                          (re.search(r"steps=(\d+)", t) for t in _texts) if m)
     orb = orbit_energy(args.ic)
     outcome = classify(sep)
-    rate = measured_rate(args.simlog)
+    rate = measured_rate(_logs)
     if rate:
         perf = (f"  {rate['steps']:,} steps in {rate['elapsed']:,.0f} s\n"
                 f"  {rate['ms']:.0f} ms/step\n"
@@ -201,7 +209,7 @@ def main():
             f"it for extended galaxies - but it is what the simulation integrates, "
             f"and the rest of this report describes the orbit as it actually is.")
 
-    _ranks = rate and re.search(r"ranks=(\d+)", open(args.simlog, errors="ignore").read())
+    _ranks = rate and re.search(r"ranks=(\d+)", _hdr)
     _nranks = int(_ranks.group(1)) if _ranks else 0
     _nodes = _nranks // 12 if _nranks else 0
     MACHINE_TEXT = (
@@ -220,9 +228,11 @@ def main():
           "particle count no matter how many ranks share the work, so beyond a few "
           "thousand ranks communication, not arithmetic, sets the pace.")
 
+    _chain_note = (f"(summed over {len(_logs)} chained jobs, each resuming from the "
+                   f"previous one's restart state) " if len(_logs) > 1 else "")
     if rate and rate["steps"] < STEPS_REQUESTED:
         PERF_COMMENT = (
-            f"This run completed {rate['steps']:,} of the {STEPS_REQUESTED:,} steps "
+            f"This run completed {rate['steps']:,} of the {STEPS_REQUESTED:,} steps {_chain_note}"
             f"requested before reaching its wall-clock budget and stopping cleanly "
             f"at a snapshot boundary, so it covers "
             f"{rate['steps'] * 100.0 / STEPS_REQUESTED:.0f}% of the intended "
@@ -276,8 +286,10 @@ def main():
             f"close passage converts orbital energy into the random motions of "
             f"individual stars and into the tidal tails, and because that drain is "
             f"one-way the pair spirals in until it merges. The end state, a single "
-            f"pressure-supported blob with no ordered rotation, is how astronomers "
-            f"think many elliptical galaxies were made." + _res_caveat)
+            f"centrally concentrated remnant surrounded by faint ring-like arcs, is "
+            f"the kind of object mergers are thought to produce. This run does not "
+            f"measure whether the remnant has lost its ordered rotation, so it should "
+            f"not be read as a finished elliptical galaxy." + _res_caveat)
     else:
         SEC4_TEXT = (
             f"The galaxies fall together from {sep[0]:.0f} kpc and reach "
@@ -501,19 +513,14 @@ def main():
             ("p", PERF_COMMENT),
             ("h", "Reproducing this"),
             ("mono",
-             "  cd /lus/flare/projects/DD_plasma_physics/claude-galaxies\n"
-             "  make                                   # build with mpicxx -fsycl\n"
-             f"  ./venv/bin/python make_ic.py --n {n} --vfrac 0.90 --out ic.bin\n"
-             "  qsub <run script>          # simulate, render, encode, report"),
-            ("h", "Files"),
-            ("mono",
-             "  nbody.cpp      SYCL + MPI direct N-body solver\n"
-             "  make_ic.py     builds the two galaxies and their orbit\n"
-             "  render.py      snapshots -> PNG frames\n"
-             "  report.py      this document\n"
-             "  run_*.sh       the PBS job that produced everything here\n"
-             "  config.sh      run parameters shared by the stages\n"
-             "  collision.mp4  the animation"),
+             "  make                                    # mpicxx -fsycl\n"
+             f"  python make_ic.py --n {n} --sep 100000 --out ic_relax.bin\n"
+             "  mpiexec -n 96 -ppn 12 ./nbody --ic ic_relax.bin --out relax \\\n"
+             "      --dt 0.015 --steps 9000 --snap-every 1000 --eps 0.05 \\\n"
+             "      --snap-stride 4 --final-state relaxed_state.bin\n"
+             "  python place_orbit.py --state relaxed_state.bin \\\n"
+             "      --out ic_encounter.bin --sep 60 --rperi 12 --vfrac 0.55\n"
+             "  qsub run_g1.sh          # encounter; submits run_g2.sh itself"),
         ])
 
     print(f"wrote {args.out}")

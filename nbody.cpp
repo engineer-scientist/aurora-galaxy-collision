@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -28,9 +29,12 @@ constexpr int kTile = 256;
 struct Args {
   std::string ic = "ic.bin";
   std::string outdir = "snaps";
+  std::string final_state;
   double dt = 0.02;
   int64_t steps = 20000;
   int64_t snap_every = 100;
+  int64_t snap_stride = 1;
+  double max_seconds = 0.0;      // 0 = run all steps
   float eps = 0.08f;
 };
 
@@ -41,9 +45,12 @@ Args parse(int argc, char **argv) {
     auto next = [&]() { return std::string(argv[++i]); };
     if (k == "--ic") a.ic = next();
     else if (k == "--out") a.outdir = next();
+    else if (k == "--final-state") a.final_state = next();
     else if (k == "--dt") a.dt = std::stod(next());
     else if (k == "--steps") a.steps = std::stoll(next());
     else if (k == "--snap-every") a.snap_every = std::stoll(next());
+    else if (k == "--snap-stride") a.snap_stride = std::stoll(next());
+    else if (k == "--max-seconds") a.max_seconds = std::stod(next());
     else if (k == "--eps") a.eps = std::stof(next());
   }
   return a;
@@ -102,19 +109,45 @@ int main(int argc, char **argv) {
 
   const Args args = parse(argc, argv);
 
-  // ---- read initial conditions (every rank reads; the file is small) ----
+  // ---- read initial conditions on rank 0, then broadcast ----
+  //
+  // Every rank reading the same file works fine on one node, but at a few
+  // thousand ranks it turns into a stampede against a single Lustre object.
+  // One reader plus a broadcast costs the same wall time and spares the
+  // filesystem.
   int64_t N = 0;
   std::vector<sycl::float4> h_pos;
   std::vector<float> h_vel;
+  std::vector<int32_t> kindbuf;
   {
-    FILE *f = std::fopen(args.ic.c_str(), "rb");
-    if (!f) { if (!rank) std::fprintf(stderr, "cannot open %s\n", args.ic.c_str()); MPI_Abort(MPI_COMM_WORLD, 1); }
-    if (std::fread(&N, sizeof(int64_t), 1, f) != 1) MPI_Abort(MPI_COMM_WORLD, 1);
-    std::vector<float> p(3 * N), v(3 * N), m(N);
-    std::fread(p.data(), sizeof(float), 3 * N, f);
-    std::fread(v.data(), sizeof(float), 3 * N, f);
-    std::fread(m.data(), sizeof(float), N, f);
-    std::fclose(f);
+    std::vector<float> p, v, m;
+    if (!rank) {
+      FILE *f = std::fopen(args.ic.c_str(), "rb");
+      if (!f) { std::fprintf(stderr, "cannot open %s\n", args.ic.c_str()); MPI_Abort(MPI_COMM_WORLD, 1); }
+      if (std::fread(&N, sizeof(int64_t), 1, f) != 1) MPI_Abort(MPI_COMM_WORLD, 1);
+      p.resize(3 * N); v.resize(3 * N); m.resize(N);
+      std::fread(p.data(), sizeof(float), 3 * N, f);
+      std::fread(v.data(), sizeof(float), 3 * N, f);
+      std::fread(m.data(), sizeof(float), N, f);
+      kindbuf.resize(N);
+      std::fread(kindbuf.data(), sizeof(int32_t), N, f);
+      std::fclose(f);
+    }
+    MPI_Bcast(&N, 1, MPI_INT64_T, 0, MPI_COMM_WORLD);
+    if (rank) { p.resize(3 * N); v.resize(3 * N); m.resize(N); kindbuf.resize(N); }
+
+    // MPI counts are int, so send in chunks that cannot overflow.
+    auto bcast_floats = [](float *buf, int64_t n) {
+      const int64_t kChunk = 256 * 1024 * 1024;
+      for (int64_t off = 0; off < n; off += kChunk)
+        MPI_Bcast(buf + off, static_cast<int>(std::min(kChunk, n - off)),
+                  MPI_FLOAT, 0, MPI_COMM_WORLD);
+    };
+    bcast_floats(p.data(), 3 * N);
+    bcast_floats(v.data(), 3 * N);
+    bcast_floats(m.data(), N);
+    MPI_Bcast(kindbuf.data(), static_cast<int>(N), MPI_INT32_T, 0, MPI_COMM_WORLD);
+
     h_pos.resize(N);
     for (int64_t i = 0; i < N; ++i)
       h_pos[i] = sycl::float4{p[3*i], p[3*i+1], p[3*i+2], m[i]};
@@ -140,8 +173,9 @@ int main(int argc, char **argv) {
   sycl::queue q{gpus[rank % gpus.size()], sycl::property::queue::in_order{}};
 
   if (!rank) {
-    std::printf("N=%lld  ranks=%d  gpus/node=%zu  dt=%g  steps=%lld  eps=%g\n",
-                (long long)N, nranks, gpus.size(), args.dt, (long long)args.steps, args.eps);
+    std::printf("N=%lld  ranks=%d  gpus/node=%zu  dt=%g  steps=%lld  eps=%g  snap_stride=%lld\n",
+                (long long)N, nranks, gpus.size(), args.dt, (long long)args.steps, args.eps,
+                (long long)args.snap_stride);
     std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     std::fflush(stdout);
   }
@@ -159,6 +193,7 @@ int main(int argc, char **argv) {
   q.memcpy(h_acc.data(), d_acc, my_n * sizeof(sycl::float4)).wait();
 
   int64_t snap = 0;
+  int64_t completed = 0;
   const auto t_start = std::chrono::steady_clock::now();
 
   for (int64_t step = 0; step <= args.steps; ++step) {
@@ -168,11 +203,17 @@ int main(int argc, char **argv) {
         std::snprintf(path, sizeof(path), "%s/snap_%05lld.bin", args.outdir.c_str(), (long long)snap);
         FILE *f = std::fopen(path, "wb");
         if (f) {
-          std::vector<float> xyz(3 * N);
-          for (int64_t i = 0; i < N; ++i) {
-            xyz[3*i] = h_pos[i].x(); xyz[3*i+1] = h_pos[i].y(); xyz[3*i+2] = h_pos[i].z();
+          // Write every snap_stride-th particle. The initial conditions are
+          // laid out in contiguous component blocks, so a fixed stride samples
+          // halo and disk of both galaxies in the right proportion - enough for
+          // the imagery, at a fraction of the bytes.
+          const int64_t ns = (N + args.snap_stride - 1) / args.snap_stride;
+          std::vector<float> xyz(3 * ns);
+          int64_t k = 0;
+          for (int64_t i = 0; i < N; i += args.snap_stride, ++k) {
+            xyz[3*k] = h_pos[i].x(); xyz[3*k+1] = h_pos[i].y(); xyz[3*k+2] = h_pos[i].z();
           }
-          std::fwrite(xyz.data(), sizeof(float), 3 * N, f);
+          std::fwrite(xyz.data(), sizeof(float), 3 * ns, f);
           std::fclose(f);
         }
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -182,8 +223,25 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
       }
       ++snap;
+
+      // Stop cleanly inside our time budget rather than being killed at the
+      // wall. Rank 0 decides and broadcasts, so every rank leaves the loop
+      // together - a rank-local decision would hang the next Allgatherv.
+      if (args.max_seconds > 0.0) {
+        int stop = 0;
+        if (!rank) {
+          const double el = std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - t_start).count();
+          stop = (el > args.max_seconds) ? 1 : 0;
+          if (stop)
+            std::printf("time budget %.0f s reached at step %lld; stopping cleanly\n",
+                        args.max_seconds, (long long)step);
+        }
+        MPI_Bcast(&stop, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (stop) { completed = step; break; }
+      }
     }
-    if (step == args.steps) break;
+    if (step == args.steps) { completed = step; break; }
 
     // kick(dt/2) -> drift(dt) -> sync -> accel -> kick(dt/2)
     for (int64_t i = 0; i < my_n; ++i) {
@@ -214,9 +272,42 @@ int main(int argc, char **argv) {
 
   if (!rank) {
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    const double pairs = double(N) * double(N) * double(args.steps);
-    std::printf("done: %lld steps in %.1f s  (%.2f ms/step, %.3g interactions/s)\n",
-                (long long)args.steps, el, 1e3 * el / double(args.steps), pairs / el);
+    // Rates must divide by the steps actually taken. Dividing by the steps
+    // *requested* silently flatters any run that stopped early.
+    const double pairs = double(N) * double(N) * double(completed);
+    std::printf("done: %lld of %lld steps in %.1f s  (%.2f ms/step, %.3g interactions/s)\n",
+                (long long)completed, (long long)args.steps, el,
+                1e3 * el / double(completed ? completed : 1), pairs / el);
+  }
+
+  // Optional full restart: positions, velocities, masses and types in the
+  // same layout make_ic.py writes, so a relaxed galaxy can be fed straight
+  // back in as initial conditions.
+  if (!args.final_state.empty()) {
+    std::vector<int> vcounts(nranks), vdispls(nranks);
+    for (int r = 0; r < nranks; ++r) {
+      vcounts[r] = counts[r] / 4 * 3;
+      vdispls[r] = displs[r] / 4 * 3;
+    }
+    MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL, h_vel.data(),
+                   vcounts.data(), vdispls.data(), MPI_FLOAT, MPI_COMM_WORLD);
+    if (!rank) {
+      FILE *f = std::fopen(args.final_state.c_str(), "wb");
+      if (f) {
+        std::vector<float> xyz(3 * N), mm(N);
+        for (int64_t i = 0; i < N; ++i) {
+          xyz[3*i] = h_pos[i].x(); xyz[3*i+1] = h_pos[i].y(); xyz[3*i+2] = h_pos[i].z();
+          mm[i] = h_pos[i].w();
+        }
+        std::fwrite(&N, sizeof(int64_t), 1, f);
+        std::fwrite(xyz.data(), sizeof(float), 3 * N, f);
+        std::fwrite(h_vel.data(), sizeof(float), 3 * N, f);
+        std::fwrite(mm.data(), sizeof(float), N, f);
+        std::fwrite(kindbuf.data(), sizeof(int32_t), N, f);
+        std::fclose(f);
+        std::printf("wrote restart state to %s\n", args.final_state.c_str());
+      }
+    }
   }
 
   sycl::free(d_pos, q);
